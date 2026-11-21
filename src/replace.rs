@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use vyges_sta::func_expr::FuncExpr;
-use vyges_sta::liberty::{Cell, Direction, Library, Port, ScanSignalType};
+use vyges_sta::liberty::{Cell, Direction, Library, Port, ScanSignalType, Seq};
 
 /// A scan cell that can replace a non-scan cell: its name and, per non-scan port (power and
 /// ground included), the scan port it maps to.
@@ -26,6 +26,9 @@ pub enum ReplaceError {
     UntypedPgPin { cell: String, pin: String },
     /// A port function that does not parse.
     BadFunction { cell: String, port: String, error: String },
+    /// An `ff_bank` or `latch_bank`: the reference's sequentials list it between the ffs and the
+    /// latches, and the state binding pairs groups by that position, which this model does not keep.
+    SeqBank { cell: String },
 }
 
 /// What the scan cell choice reads besides the merged library: the library each cell came from
@@ -134,18 +137,104 @@ fn parse_function(cell: &Cell, p: &Port) -> Result<Option<FuncExpr>, ReplaceErro
         .map_err(|error| ReplaceError::BadFunction { cell: cell.name.clone(), port: p.name.clone(), error })
 }
 
-/// Two functions alike: the same operator at every node, and at every port leaf the same name
-/// and direction in its own cell (as two ports compare).
-fn functions_equiv(a: &FuncExpr, ca: &Cell, b: &FuncExpr, cb: &Cell) -> bool {
+/// `StatePortMap` (OpenROAD #12124): each state variable of the non-scan cell, by name, to the
+/// state variable holding the same role in the scan cell (or its test cell).
+type StatePorts = BTreeMap<String, String>;
+
+/// `IsBoundScanStatePort`: `scan_port` is the target of some binding.
+fn is_bound_scan_state_port(scan_port: &str, state_ports: &StatePorts) -> bool {
+    state_ports.values().any(|v| v == scan_port)
+}
+
+/// `FuncEquiv`: the same operator at every node; at a port leaf, a bound non-scan state variable
+/// must name its bound scan variable, and any other leaf must name the same port with the same
+/// direction in its own cell (`LibertyPort::equiv`) that is NOT a bound scan state variable.
+fn functions_equiv(a: &FuncExpr, ca: &Cell, b: &FuncExpr, cb: &Cell, sp: &StatePorts) -> bool {
     match (a, b) {
-        (FuncExpr::Port(x), FuncExpr::Port(y)) => x == y && function_port_direction(ca, x) == function_port_direction(cb, y),
-        (FuncExpr::Not(x), FuncExpr::Not(y)) => functions_equiv(x, ca, y, cb),
+        (FuncExpr::Port(x), FuncExpr::Port(y)) => match sp.get(x) {
+            Some(bound) => bound == y,
+            None => !is_bound_scan_state_port(y, sp) && x == y && function_port_direction(ca, x) == function_port_direction(cb, y),
+        },
+        (FuncExpr::Not(x), FuncExpr::Not(y)) => functions_equiv(x, ca, y, cb, sp),
         (FuncExpr::And(x1, x2), FuncExpr::And(y1, y2)) | (FuncExpr::Or(x1, x2), FuncExpr::Or(y1, y2)) | (FuncExpr::Xor(x1, x2), FuncExpr::Xor(y1, y2)) => {
-            functions_equiv(x1, ca, y1, cb) && functions_equiv(x2, ca, y2, cb)
+            functions_equiv(x1, ca, y1, cb, sp) && functions_equiv(x2, ca, y2, cb, sp)
         }
         (FuncExpr::One, FuncExpr::One) | (FuncExpr::Zero, FuncExpr::Zero) => true,
         _ => false,
     }
+}
+
+/// `FuncEquiv` on two optional expressions: both absent is alike, one absent is not.
+fn opt_equiv(a: Option<&FuncExpr>, ca: &Cell, b: Option<&FuncExpr>, cb: &Cell, sp: &StatePorts) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => functions_equiv(a, ca, b, cb, sp),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// A sequential group's expression (`makeSeqFunc`: an empty attribute is none).
+fn parse_seq_func(cell: &Cell, what: &str, text: Option<&str>) -> Result<Option<FuncExpr>, ReplaceError> {
+    text.filter(|f| !f.trim().is_empty())
+        .map(FuncExpr::parse)
+        .transpose()
+        .map_err(|error| ReplaceError::BadFunction { cell: cell.name.clone(), port: what.to_string(), error })
+}
+
+/// `BindSequentialOutputs`: the i-th group's state variable (and inverted one) of `from` to the
+/// i-th group's of `to`; false when the group counts differ, an ff meets a latch, or a variable
+/// is present on one side only.
+fn bind_sequential_outputs(from: &[Seq], to: &[Seq], sp: &mut StatePorts) -> bool {
+    if from.len() != to.len() {
+        return false;
+    }
+    let mut bind = |f: &Option<String>, t: &Option<String>| match (f, t) {
+        (Some(f), Some(t)) => {
+            sp.insert(f.clone(), t.clone());
+            true
+        }
+        (f, t) => f.is_none() && t.is_none(),
+    };
+    from.iter().zip(to).all(|(f, t)| f.is_register == t.is_register && bind(&f.output, &t.output) && bind(&f.output_inv, &t.output_inv))
+}
+
+/// `BindStatePorts`: bind by position, then require each pair of groups to have alike clock,
+/// clear and preset (through the binding) and the same clear-and-preset values, and the non-scan
+/// next state alike the scan cell's TEST CELL next state (bound afresh against the test cell; the
+/// scan cell's own next state has the scan mux in it). No test cell: no binding.
+fn bind_state_ports(non_scan: &Cell, scan: &Cell, sp: &mut StatePorts) -> Result<bool, ReplaceError> {
+    for c in [Some(non_scan), Some(scan), scan.test_cell.as_deref()].into_iter().flatten() {
+        if c.has_seq_bank {
+            return Err(ReplaceError::SeqBank { cell: c.name.clone() });
+        }
+    }
+    if !bind_sequential_outputs(&non_scan.seqs, &scan.seqs, sp) {
+        return Ok(false);
+    }
+    for (n, s) in non_scan.seqs.iter().zip(&scan.seqs) {
+        for (what, a, b) in [("clock", &n.clock, &s.clock), ("clear", &n.clear, &s.clear), ("preset", &n.preset, &s.preset)] {
+            let fa = parse_seq_func(non_scan, what, a.as_deref())?;
+            let fb = parse_seq_func(scan, what, b.as_deref())?;
+            if !opt_equiv(fa.as_ref(), non_scan, fb.as_ref(), scan, sp) {
+                return Ok(false);
+            }
+        }
+        if n.clear_preset_var1 != s.clear_preset_var1 || n.clear_preset_var2 != s.clear_preset_var2 {
+            return Ok(false);
+        }
+    }
+    let Some(test) = scan.test_cell.as_deref() else { return Ok(false) };
+    let mut test_sp = StatePorts::new();
+    if !bind_sequential_outputs(&non_scan.seqs, &test.seqs, &mut test_sp) {
+        return Ok(false);
+    }
+    for (n, t) in non_scan.seqs.iter().zip(&test.seqs) {
+        let fa = parse_seq_func(non_scan, "next_state", n.data.as_deref())?;
+        let fb = parse_seq_func(test, "next_state", t.data.as_deref())?;
+        if !opt_equiv(fa.as_ref(), non_scan, fb.as_ref(), test, &test_sp) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The power and ground pins with a known `pg_type`; any other `pg_pin` refuses the cell.
@@ -158,18 +247,19 @@ fn pg_pins(cell: &Cell) -> Result<&[(String, String)], ReplaceError> {
     Ok(&cell.pg_pins)
 }
 
-/// `FindEquivalentPortInScanCell`: the FIRST signal port of `scan` (in its port order) with the
-/// direction of `p` and — when neither has a function, the same name; otherwise alike functions.
-fn find_equivalent_port<'a>(non_scan: &Cell, p: &Port, scan: &'a Cell) -> Result<Option<&'a str>, ReplaceError> {
+/// `FindEquivalentPortInScanCell`: the FIRST signal port of `scan` (in its port order), bound
+/// state variables skipped, with the direction of `p` and — when neither has a function, the same
+/// name; otherwise alike functions through the binding.
+fn find_equivalent_port<'a>(non_scan: &Cell, p: &Port, scan: &'a Cell, sp: &StatePorts) -> Result<Option<&'a str>, ReplaceError> {
     let pf = parse_function(non_scan, p)?;
     for q in scan.top_level_ports() {
-        if direction(p) != direction(q) {
+        if is_bound_scan_state_port(&q.name, sp) || direction(p) != direction(q) {
             continue;
         }
         let qf = parse_function(scan, q)?;
         let alike = match (&pf, &qf) {
             (None, None) => p.name == q.name,
-            (Some(a), Some(b)) => functions_equiv(a, non_scan, b, scan),
+            (Some(a), Some(b)) => functions_equiv(a, non_scan, b, scan, sp),
             _ => false,
         };
         if alike {
@@ -181,6 +271,8 @@ fn find_equivalent_port<'a>(non_scan: &Cell, p: &Port, scan: &'a Cell) -> Result
 
 /// Whether `scan` can replace `non_scan`, and the port mapping when it can:
 ///
+/// - first the state variables are bound ([`bind_state_ports`]); no binding: no. Bound state
+///   variables have no pins and stay out of the mapping and the checks below;
 /// - each signal port of the non-scan cell maps to the FIRST signal port of the scan cell (in its
 ///   port order) with the same direction and — when neither has a function, the same name;
 ///   otherwise alike functions; none: no;
@@ -188,11 +280,18 @@ fn find_equivalent_port<'a>(non_scan: &Cell, p: &Port, scan: &'a Cell) -> Result
 /// - every scan signal port nothing mapped to must be a scan port of the scan cell's test cell
 ///   (a port of it with a scan signal type) — an extra preset, clear or enable says no.
 pub fn is_scan_equivalent(non_scan: &Cell, scan: &Cell) -> Result<Option<BTreeMap<String, String>>, ReplaceError> {
+    let mut sp = StatePorts::new();
+    if !bind_state_ports(non_scan, scan, &mut sp)? {
+        return Ok(None);
+    }
     let mut mapping = BTreeMap::new();
     let mut seen: Vec<&str> = Vec::new();
     let scan_ports = scan.top_level_ports();
     for p in non_scan.top_level_ports() {
-        let Some(q) = find_equivalent_port(non_scan, p, scan)? else { return Ok(None) };
+        if sp.contains_key(&p.name) {
+            continue;
+        }
+        let Some(q) = find_equivalent_port(non_scan, p, scan, &sp)? else { return Ok(None) };
         mapping.insert(p.name.clone(), q.to_string());
         seen.push(q);
     }
@@ -202,7 +301,7 @@ pub fn is_scan_equivalent(non_scan: &Cell, scan: &Cell) -> Result<Option<BTreeMa
         mapping.insert(name.clone(), q.clone());
     }
     for q in &scan_ports {
-        if seen.contains(&q.name.as_str()) {
+        if is_bound_scan_state_port(&q.name, &sp) || seen.contains(&q.name.as_str()) {
             continue;
         }
         let scan_port = scan.test_cell.as_deref().and_then(|t| t.top_level_ports().into_iter().find(|tp| tp.name == q.name));
@@ -317,13 +416,14 @@ fn find_primary_output_port(cell: &Cell) -> Result<Option<&Port>, ReplaceError> 
 }
 
 /// `RelativeDriveResistanceDiff`: |R_non_scan - R_scan| / max(|R_non_scan|, |R_scan|) of the
-/// primary output and the scan port it maps to (by the mapping, else the first equivalent port,
-/// else by name); the largest value when there is none, 0 when both are 0.
+/// primary output and the scan port it maps to (by the mapping, else — when the state variables
+/// bind — the first equivalent port through the binding, else by name); the largest value when there is none, 0 when both are 0.
 fn relative_drive_resistance_diff(non_scan: &Cell, non_scan_out: Option<&Port>, scan: &Cell, mapping: &BTreeMap<String, String>) -> Result<f64, ReplaceError> {
     let Some(out) = non_scan_out else { return Ok(f64::MAX) };
     let mut scan_out = mapping.get(&out.name).and_then(|m| scan.port(m)).map(|p| p.name.as_str());
-    if scan_out.is_none() {
-        scan_out = find_equivalent_port(non_scan, out, scan)?;
+    let mut sp = StatePorts::new();
+    if scan_out.is_none() && bind_state_ports(non_scan, scan, &mut sp)? {
+        scan_out = find_equivalent_port(non_scan, out, scan, &sp)?;
     }
     if scan_out.is_none() {
         scan_out = scan.port(&out.name).map(|p| p.name.as_str());
@@ -668,5 +768,77 @@ mod tests {
         let sel = Selection { dont_use: dont_use_cells(&l, &["sdff".into(), "dff".into()]), ..Default::default() };
         assert_eq!(scan_equivalents(&l, &m, &sel).unwrap()["dff"].scan_cell, "sdff_twin");
         assert_eq!(dont_use_cells(&l, &["sdff*".into()]).into_iter().collect::<Vec<_>>(), ["sdff", "sdff_twin", "sdff_unused"]);
+    }
+
+    /// `dff` against a variant of `sdff` (its text with `edits` applied), as the only two cells.
+    fn bind_against(edits: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
+        let mut scan = LIB[LIB.find("cell (sdff) {").unwrap()..LIB.find("cell (sdff_unused)").unwrap()].to_string();
+        for (a, b) in edits {
+            assert!(scan.contains(a), "{a}");
+            scan = scan.replace(a, b);
+        }
+        let dff = &LIB[LIB.find("cell (dff) {").unwrap()..LIB.find("cell (dffr)").unwrap()];
+        let text = format!("{} {dff} {scan} }}", &LIB[..LIB.find("cell (dff) {").unwrap()]);
+        let l = Library::read(&parse(&text).unwrap()).unwrap();
+        is_scan_equivalent(&l.cells["dff"], &l.cells["sdff"]).unwrap()
+    }
+
+    // Rule (OpenROAD #12124 `BindSequentialOutputs`): state variable names are local to a cell, so
+    // they bind BY POSITION — the scan cell's ff(S0, S0N) stands for dff's ff(IQ, IQN) and its Q
+    // "S0" matches dff's Q "IQ" through the binding; the bound variables are not in the mapping.
+    #[test]
+    fn state_variables_bind_by_position_not_name() {
+        let renamed = [("ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"(D", "ff (S0, S0N) { clocked_on : \"CLK\"; next_state : \"(D"),
+            ("pin (Q) { direction : output; function : \"IQ\"; }\n", "pin (Q) { direction : output; function : \"S0\"; }\n")];
+        let m = bind_against(&renamed).expect("bound by position");
+        assert_eq!(m.get("Q").map(String::as_str), Some("Q"));
+        assert!(!m.contains_key("IQ") && !m.contains_key("S0"));
+        // an ff against a latch, or a missing inverted variable, does not line up
+        assert_eq!(bind_against(&[("ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"(D&!SCE)|(SCD&SCE)\"; }", "latch (IQ, IQN) { enable : \"CLK\"; data_in : \"(D&!SCE)|(SCD&SCE)\"; }")]), None);
+        assert_eq!(bind_against(&[("ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"(D", "ff (IQ) { clocked_on : \"CLK\"; next_state : \"(D")]), None);
+        // the scan cell naming its variables in the opposite order (ff(IQN, IQ), Q "IQN", Q_N "IQ"):
+        // dff's Q "IQ" maps to Q, not to Q_N, whose function names "IQ" by text only
+        let swapped = [
+            ("ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"(D", "ff (IQN, IQ) { clocked_on : \"CLK\"; next_state : \"(D"),
+            ("pin (Q) { direction : output; function : \"IQ\"; }\n", "pin (Q) { direction : output; function : \"IQN\"; } pin (Q_N) { direction : output; function : \"IQ\"; }\n"),
+            ("test_cell () { ff (IQ, IQN)", "test_cell () { ff (IQN, IQ)"),
+            ("function : \"IQ\"; signal_type : test_scan_out; }", "function : \"IQN\"; signal_type : test_scan_out; } pin (Q_N) { direction : output; function : \"IQ\"; signal_type : test_scan_out_inverted; }"),
+        ];
+        assert_eq!(bind_against(&swapped).expect("bound by position").get("Q").map(String::as_str), Some("Q"));
+        // the unrenamed pair binds the same way
+        assert!(bind_against(&[]).is_some());
+    }
+
+    // Rule (#12124 `BindStatePorts`): the bound groups must have alike clock, clear and preset and
+    // the same clear_preset_var values.
+    #[test]
+    fn the_bound_groups_need_the_same_clock_clear_and_preset() {
+        let ff = "ff (IQ, IQN) { clocked_on : \"CLK\";";
+        assert_eq!(bind_against(&[(ff, "ff (IQ, IQN) { clocked_on : \"!CLK\";")]), None);
+        assert_eq!(bind_against(&[(ff, "ff (IQ, IQN) { clocked_on : \"CLK\"; clear : \"D\";")]), None);
+        assert_eq!(bind_against(&[(ff, "ff (IQ, IQN) { clocked_on : \"CLK\"; preset : \"D\";")]), None);
+        assert_eq!(bind_against(&[(ff, "ff (IQ, IQN) { clocked_on : \"CLK\"; clear_preset_var1 : L;")]), None);
+        assert_eq!(bind_against(&[(ff, "ff (IQ, IQN) { clocked_on : \"CLK\"; clear_preset_var2 : H;")]), None);
+        assert!(bind_against(&[(ff, "ff (IQ, IQN) { clocked_on : \"CLK\"; clear_preset_var1 : X;")]).is_some());
+    }
+
+    // Rule (#12124): the non-scan next state is compared with the scan cell's TEST CELL next state
+    // (scan disabled), bound afresh against the test cell; a scan cell storing the inverted data
+    // says no, and a test cell with no ff group does not line up.
+    #[test]
+    fn next_state_is_matched_against_the_test_cell() {
+        assert_eq!(bind_against(&[("test_cell () { ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"D\"; }", "test_cell () { ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"!D\"; }")]), None);
+        assert_eq!(bind_against(&[("test_cell () { ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"D\"; }", "test_cell () {")]), None);
+        // the test cell's own variable names bind too
+        let t = bind_against(&[("test_cell () { ff (IQ, IQN) { clocked_on : \"CLK\"; next_state : \"D\"; }", "test_cell () { ff (T0, T0N) { clocked_on : \"CLK\"; next_state : \"D\"; }")]);
+        assert!(t.is_some());
+    }
+
+    // Refusal: an ff_bank shifts the reference's sequentials positions, which this model does not keep.
+    #[test]
+    fn a_sequential_bank_is_refused() {
+        let text = LIB.replace("cell (buf)", "cell (bank) { ff_bank (IQ, IQN, 2) { clocked_on : \"CLK\"; next_state : \"D\"; } pin (CLK) { direction : input; } } cell (buf)");
+        let l = Library::read(&parse(&text).unwrap()).unwrap();
+        assert_eq!(is_scan_equivalent(&l.cells["bank"], &l.cells["sdff"]), Err(ReplaceError::SeqBank { cell: "bank".into() }));
     }
 }
