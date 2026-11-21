@@ -186,7 +186,9 @@ impl ScanCellsBucket {
     }
 }
 
-/// `ceil(bits / max_length)` chains, capped by `max_chains`; then `ceil(bits / chains)` per chain.
+/// `ceil(bits / max_length)` chains, capped by `max_chains`; then `ceil(bits / chains)` per chain;
+/// then the count again as `ceil(bits / length)` (OpenROAD #12130: a capped count can be more than
+/// the balanced length needs, and the extra chains would be empty).
 pub fn infer_chain_count_from_max_length(
     total_bits: &HashMap<u64, u64>,
     max_length: u64,
@@ -201,7 +203,8 @@ pub fn infer_chain_count_from_max_length(
         if count == 0 {
             return Err(ArchitectError::NoChainsAllowed);
         }
-        out.insert(hash, HashDomainLimits { chain_count: count, max_length: bits.div_ceil(count) });
+        let length = bits.div_ceil(count);
+        out.insert(hash, HashDomainLimits { chain_count: bits.div_ceil(length), max_length: length });
     }
     Ok(out)
 }
@@ -305,9 +308,10 @@ fn optimize_scan_wirelength(cells: &mut Vec<ScanCell>) -> Result<(), ArchitectEr
     Ok(())
 }
 
-/// Every chain, sorted by name AS A STRING: `chain_10` comes before `chain_2`.
+/// Every chain with a bit (OpenROAD #12130: multi-bit cells can use up a group's cells before its
+/// last chains), sorted by name AS A STRING: `chain_10` comes before `chain_2`.
 pub fn get_scan_chains(chains: BTreeMap<u64, Vec<ScanChain>>) -> Vec<ScanChain> {
-    let mut flat: Vec<ScanChain> = chains.into_values().flatten().collect();
+    let mut flat: Vec<ScanChain> = chains.into_values().flatten().filter(|c| c.bits != 0).collect();
     flat.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     flat
 }
@@ -399,10 +403,23 @@ mod tests {
     fn max_chains_caps_the_count_and_lengthens_the_chains() {
         let l = infer_chain_count_from_max_length(&[(1, 10)].into_iter().collect(), 2, Some(3)).unwrap();
         assert_eq!(l[&1], HashDomainLimits { chain_count: 3, max_length: 4 });
+        // Rule (OpenROAD #12130): 10 bits capped at 6 chains are 2 long, so 5 chains, not 6.
+        let l = infer_chain_count_from_max_length(&[(1, 10)].into_iter().collect(), 1, Some(6)).unwrap();
+        assert_eq!(l[&1], HashDomainLimits { chain_count: 5, max_length: 2 });
         assert_eq!(
             infer_chain_count_from_max_length(&[(1, 10)].into_iter().collect(), 2, Some(0)),
             Err(ArchitectError::NoChainsAllowed)
         );
+    }
+
+    /// Rule (`getScanChains`, OpenROAD #12130): a chain left with no bit is dropped, the rest keep
+    /// their names and string order.
+    #[test]
+    fn an_empty_chain_is_dropped() {
+        let chain = |name: &str, bits: u64| ScanChain { name: name.into(), cells: vec![], bits };
+        let chains = BTreeMap::from([(1, vec![chain("chain_0", 3), chain("chain_1", 0)]), (2, vec![chain("chain_2", 0), chain("chain_10", 1)])]);
+        let names: Vec<String> = get_scan_chains(chains).into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["chain_0", "chain_10"]);
     }
 
     #[test]
