@@ -159,8 +159,10 @@ pub fn stitch(
             let pins = lib.cells.get(&master).and_then(cell_pins).ok_or_else(|| StitchError::Refused(format!("{}: master {master} has no scan in, enable and out", c.name)))?;
             cells.push(Cellp { name: c.name.clone(), pins });
         }
+        // An empty chain connects nothing and gets no scan ports; its ordinal is still used up
+        // (OpenROAD #11995).
         if cells.is_empty() {
-            return Err(StitchError::Refused(format!("chain {} has no cells", chain.name)));
+            continue;
         }
         out.push(stitch_chain(d, config, &cells, ordinal, trace)?);
     }
@@ -180,20 +182,16 @@ fn stitch_chain(d: &mut dyn StitchDesign, config: &StitchConfig, cells: &[Cellp]
     }
     let first = &cells[0];
     let last = &cells[cells.len() - 1];
-    // The cells between the first and the last.
-    let middle = if cells.len() > 2 { &cells[1..cells.len() - 1] } else { &[][..] };
-    for (i, current) in middle.iter().enumerate() {
-        // ⚠️ The reference reads one past the end on the last middle cell; the slot it reads
-        // still holds the last cell it popped, so the last middle cell feeds the last cell.
-        let next = middle.get(i + 1).unwrap_or(last);
-        connect(d, &next.name, &next.scan_in(), &current.scan_out(), false, trace)?;
+    // From the third cell on, each takes the previous one's scan out, in order; the second is
+    // connected after the first, below (OpenROAD #11995 states it so; the sequence is the one the
+    // deque walk made before).
+    for pair in cells[1..].windows(2) {
+        connect(d, &pair[1].name, &pair[1].scan_in(), &pair[0].scan_out(), false, trace)?;
     }
     connect(d, &first.name, &first.enable(), &scan_enable, false, trace)?;
     connect(d, &first.name, &first.scan_in(), &scan_in, false, trace)?;
-    if let Some(second) = middle.first() {
+    if let Some(second) = cells.get(1) {
         connect(d, &second.name, &second.scan_in(), &first.scan_out(), false, trace)?;
-    } else if cells.len() > 1 {
-        connect(d, &last.name, &last.scan_in(), &first.scan_out(), false, trace)?;
     }
     let scan_out_name = format_pattern(&config.out_name_pattern, ordinal).map_err(StitchError::Refused)?;
     let scan_out = find_or_create_scan_out(d, &last.scan_out(), &scan_out_name)?;
@@ -420,8 +418,7 @@ mod tests {
 
     #[test]
     fn a_chain_runs_from_the_scan_in_through_each_cell_in_order() {
-        // Rules (ScanStitch::Stitch): first <- scan_in; each later cell <- the previous Q — the
-        // last one through the past-the-end read, which yields the popped last cell.
+        // Rules (ScanStitch::Stitch): first <- scan_in; each later cell <- the previous Q.
         for names in [vec!["a"], vec!["a", "b"], vec!["a", "b", "c"], vec!["a", "b", "c", "d", "e"]] {
             let mut d = design(&names);
             let mut trace = Vec::new();
@@ -433,6 +430,18 @@ mod tests {
             // The last cell's Q net has no output port: a new one, named for the chain.
             assert_eq!(r.scan_out, Term::Port("scan_out_3".into()));
         }
+    }
+
+    /// Rule (`ScanStitch::Stitch`, OpenROAD #11995): an empty chain connects nothing and makes
+    /// no scan port.
+    #[test]
+    fn an_empty_chain_is_skipped() {
+        let mut d = design(&[]);
+        let mut trace = Vec::new();
+        let empty = crate::architect::ScanChain { name: "chain_0".into(), cells: vec![], bits: 0 };
+        let lib = vyges_sta::liberty::Library::default();
+        let r = stitch(&mut d, &lib, &|_: &str| String::new(), &StitchConfig::default(), &[empty.clone(), empty], &mut trace).unwrap();
+        assert!(r.is_empty() && d.ports.is_empty() && trace.is_empty());
     }
 
     #[test]
