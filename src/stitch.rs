@@ -188,7 +188,8 @@ fn stitch_chain(d: &mut dyn StitchDesign, config: &StitchConfig, cells: &[Cellp]
     for pair in cells[1..].windows(2) {
         connect(d, &pair[1].name, &pair[1].scan_in(), &pair[0].scan_out(), false, trace)?;
     }
-    connect(d, &first.name, &first.enable(), &scan_enable, false, trace)?;
+    // The first cell takes only its scan in here: the loop above already connected its enable,
+    // and the reference no longer connects it a second time (OpenROAD #12486, in the b6cfa691 pin).
     connect(d, &first.name, &first.scan_in(), &scan_in, false, trace)?;
     if let Some(second) = cells.get(1) {
         connect(d, &second.name, &second.scan_in(), &first.scan_out(), false, trace)?;
@@ -447,7 +448,8 @@ mod tests {
     #[test]
     fn the_connect_sequence_is_the_references() {
         // Every cell's enable first, then the middle cells (each by the NEXT cell), then the first
-        // cell's enable again and its scan in, then the second's, then the scan out preserving.
+        // cell's scan in (its enable is NOT connected again since OpenROAD #12486, b6cfa691 pin),
+        // then the second's, then the scan out preserving.
         let names = ["a", "b", "c", "d"];
         let mut d = design(&names);
         let mut trace = Vec::new();
@@ -462,7 +464,6 @@ mod tests {
                 "Cell \"d\", driver: \"scan_enable_0\" -> load: \"SCE\"",
                 "Cell \"c\", driver: \"Q\" -> load: \"SCD\"",
                 "Cell \"d\", driver: \"Q\" -> load: \"SCD\"",
-                "Cell \"a\", driver: \"scan_enable_0\" -> load: \"SCE\"",
                 "Cell \"a\", driver: \"scan_in_0\" -> load: \"SCD\"",
                 "Cell \"b\", driver: \"Q\" -> load: \"SCD\"",
                 "Cell \"d\", driver: \"Q\" -> load: \"scan_out_0\"",
