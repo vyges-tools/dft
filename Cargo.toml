@@ -30,7 +30,7 @@ vyges-sta = { git = "https://github.com/vyges-tools/sta.git", branch = "repin-b6
 # The design database: the instance walk that replaces flops by scan flops.
 vyges-opendb = { git = "https://github.com/vyges-tools/opendb.git", branch = "repin-b6cfa691", features = ["gen-write"] }
 # The R-tree the placed-cell scan order walks (bulk load, removal, incremental nearest query).
-vyges-drt = { git = "https://github.com/vyges-tools/drt", branch = "main", default-features = false }
+vyges-drt = { git = "https://github.com/vyges-tools/drt", branch = "repin-b6cfa691", default-features = false }
 # The timer's netlist as the database holds it (the router's reader, so one reader serves both),
 # and the constraints: the clocks a scan cell's clock pin is reached by.
 vyges-grt = { git = "https://github.com/vyges-tools/grt.git", branch = "repin-b6cfa691", features = ["odb"] }
